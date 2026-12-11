@@ -92,30 +92,70 @@ func (p *defaultPolicy[V]) Push(keys []uint64) bool {
 // Add decides whether the item with the given key and cost should be accepted by
 // the policy. It returns the list of victims that have been evicted and a boolean
 // indicating whether the incoming item should be accepted.
+//
+// Add preserves the historical two-result signature for compatibility. Hard
+// capacity/domain rejections (cost over MaxCost, negative cost) are reported as
+// (nil, false); callers that need the stable rejection cause should use
+// AddWithError.
 func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
+	victims, added, _ := p.admitRequest(key, cost)
+	return victims, added
+}
+
+// AddWithError is the error-returning admission entry point. It has the same
+// admission and eviction semantics as Add, but a hard capacity/domain rejection
+// returns the stable sentinel ErrCostExceedsMaxCost or ErrInvalidCost (use
+// errors.Is) instead of a bare false.
+//
+// When err is non-nil the call is atomic: the cost guard runs before any map,
+// counter, sketch/sample or metric mutation, so existing items and counters
+// are untouched and no eviction victim is produced. The caller may correct the
+// cost and call again.
+func (p *defaultPolicy[V]) AddWithError(key uint64, cost int64) ([]*Item[V], bool, error) {
+	return p.admitRequest(key, cost)
+}
+
+// admitRequest is the single admission decision core. It takes p.Lock itself,
+// so Add and AddWithError are safe to call without an external lock.
+func (p *defaultPolicy[V]) admitRequest(key uint64, cost int64) (victims []*Item[V], added bool, err error) {
 	p.Lock()
 	defer p.Unlock()
 
-	// Cannot add an item bigger than entire cache.
-	if cost > p.evict.getMaxCost() {
-		return nil, false
+	maxCost := p.evict.getMaxCost()
+
+	// Costs are non-negative resource quantities. Reject negative values
+	// (which can only arise from arithmetic wrap or a caller bug) before they
+	// can decrease the cumulative ledger.
+	if cost < 0 {
+		return nil, false, ErrInvalidCost
+	}
+
+	// Cannot add an item bigger than entire cache. This is an exact
+	// comparison on the int64 domain and never depends on cumulative sums, so
+	// a budget close to MaxInt64 cannot bypass it through overflow.
+	if cost > maxCost {
+		return nil, false, ErrCostExceedsMaxCost
 	}
 
 	// No need to go any further if the item is already in the cache.
 	if has := p.evict.updateIfHas(key, cost); has {
 		// An update does not count as an addition, so return false.
-		return nil, false
+		return nil, false, nil
 	}
 
 	// If the execution reaches this point, the key doesn't exist in the cache.
-	// Calculate the remaining room in the cache (usually bytes).
-	room := p.evict.roomLeft(cost)
-	if room >= 0 {
+	// The ledger invariant is that used is the exact (non-wrapping) sum of the
+	// resident non-negative costs and, for a normally configured cache,
+	// 0 <= used <= maxCost. The free room is therefore a plain subtraction that
+	// cannot overflow; the fit test below replaces the old
+	// maxCost-(used+cost) expression whose intermediate sum could wrap at the
+	// int64 boundary.
+	if cost <= p.evict.roomAvailable() {
 		// There's enough room in the cache to store the new item without
 		// overflowing. Do that now and stop here.
 		p.evict.add(key, cost)
 		p.metrics.add(costAdd, key, uint64(cost))
-		return nil, true
+		return nil, true, nil
 	}
 
 	// incHits is the hit count for the incoming item.
@@ -126,11 +166,12 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 	// O(lg N).
 	sample := make([]*policyPair, 0, lfuSample)
 	// As items are evicted they will be appended to victims.
-	victims := make([]*Item[V], 0)
+	victims = make([]*Item[V], 0)
 
 	// Delete victims until there's enough space or a minKey is found that has
-	// more hits than incoming item.
-	for ; room < 0; room = p.evict.roomLeft(cost) {
+	// more hits than incoming item. The room predicate is recomputed from the
+	// exact ledger after every deletion.
+	for cost > p.evict.roomAvailable() {
 		// Fill up empty slots in sample.
 		sample = p.evict.fillSample(sample)
 
@@ -146,7 +187,7 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 		// If the incoming item isn't worth keeping in the policy, reject.
 		if incHits < minHits {
 			p.metrics.add(rejectSets, key, 1)
-			return victims, false
+			return victims, false, nil
 		}
 
 		// Delete the victim from metadata.
@@ -165,7 +206,7 @@ func (p *defaultPolicy[V]) Add(key uint64, cost int64) ([]*Item[V], bool) {
 
 	p.evict.add(key, cost)
 	p.metrics.add(costAdd, key, uint64(cost))
-	return victims, true
+	return victims, true, nil
 }
 
 func (p *defaultPolicy[V]) Has(key uint64) bool {
@@ -183,7 +224,7 @@ func (p *defaultPolicy[V]) Del(key uint64) {
 
 func (p *defaultPolicy[V]) Cap() int64 {
 	p.Lock()
-	capacity := p.evict.getMaxCost() - p.evict.used
+	capacity := p.evict.roomAvailable()
 	p.Unlock()
 	return capacity
 }
@@ -273,8 +314,36 @@ func (p *sampledLFU) updateMaxCost(maxCost int64) {
 	atomic.StoreInt64(&p.maxCost, maxCost)
 }
 
+// roomAvailable returns maxCost-used, the cost budget currently free. The
+// admission path keeps both values in the non-negative int64 domain and
+// maintains used as the exact sum of keyCosts, so this subtraction is exact
+// for every supported configuration. The checked helper additionally makes an
+// out-of-domain UpdateMaxCost value wrap-free: overflow is reported as the
+// saturated boundary rather than silently rolling over.
+func (p *sampledLFU) roomAvailable() int64 {
+	room, ok := checkedSubInt64(p.getMaxCost(), p.used)
+	if !ok {
+		if p.getMaxCost() < 0 {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return room
+}
+
+// roomLeft returns the room remaining for an item of the given cost. It is
+// overflow-safe; production admission uses roomAvailable plus an explicit
+// cost comparison instead, while this helper remains for callers and tests
+// that want the combined value.
 func (p *sampledLFU) roomLeft(cost int64) int64 {
-	return p.getMaxCost() - (p.used + cost)
+	room := p.roomAvailable()
+	left, ok := checkedSubInt64(room, cost)
+	if !ok {
+		// The true result is below MinInt64: report a large deficit rather
+		// than a wrapped, possibly positive value.
+		return math.MinInt64
+	}
+	return left
 }
 
 func (p *sampledLFU) fillSample(in []*policyPair) []*policyPair {
@@ -295,7 +364,14 @@ func (p *sampledLFU) del(key uint64) {
 	if !ok {
 		return
 	}
-	p.used -= cost
+	// used is the exact sum including this key's cost (all stored costs are
+	// non-negative), so the subtraction cannot underflow. The checked update
+	// is defense in depth against any pre-existing saturated ledger state.
+	if used, ok := checkedSubInt64(p.used, cost); ok {
+		p.used = used
+	} else {
+		p.used = 0
+	}
 	delete(p.keyCosts, key)
 	p.metrics.add(costEvict, key, uint64(cost))
 	p.metrics.add(keyEvict, key, 1)
@@ -303,7 +379,14 @@ func (p *sampledLFU) del(key uint64) {
 
 func (p *sampledLFU) add(key uint64, cost int64) {
 	p.keyCosts[key] = cost
-	p.used += cost
+	// Callers only add after proving cost <= roomAvailable, which keeps the
+	// new total within maxCost <= MaxInt64. The checked accumulation keeps
+	// the ledger wrap-free even for direct/internal callers.
+	if used, ok := checkedAddInt64(p.used, cost); ok {
+		p.used = used
+	} else {
+		p.used = math.MaxInt64
+	}
 }
 
 func (p *sampledLFU) updateIfHas(key uint64, cost int64) bool {
@@ -318,7 +401,21 @@ func (p *sampledLFU) updateIfHas(key uint64, cost int64) bool {
 			diff := cost - prev
 			p.metrics.add(costAdd, key, uint64(diff))
 		}
-		p.used += cost - prev
+		// Replace prev by cost in the cumulative ledger using checked
+		// arithmetic so a boundary-spanning rewrite can never wrap used into a
+		// negative or tiny value. The per-key map always keeps the exact
+		// cost; in the impossible-to-represent out-of-int64 total regime the
+		// cumulative field saturates at the boundary.
+		rest, ok := checkedSubInt64(p.used, prev)
+		if ok {
+			if updated, ok := checkedAddInt64(rest, cost); ok {
+				p.used = updated
+			} else {
+				p.used = math.MaxInt64
+			}
+		} else {
+			p.used = math.MaxInt64
+		}
 		p.keyCosts[key] = cost
 		return true
 	}

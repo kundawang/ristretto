@@ -7,6 +7,14 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Added
+
+- Add `Cache.SetWithError` / `Cache.SetChecked` and `defaultPolicy.AddWithError` for synchronous admission with a stable, `errors.Is`-identifiable `ErrCostExceedsMaxCost` sentinel; an over-limit rejection is atomic (no items, counters, metrics or callbacks change) and the cost can be corrected and retried.
+
+### Fixed
+
+- Make capacity accounting overflow-safe near the int64 cost bound: room and cumulative cost updates use checked arithmetic and an exact `maxCost - used` fit predicate instead of wrapping `used + cost`, and the internal storage-cost surcharge can no longer wrap a near-boundary cost into a negative value. Deletion and `Clear`/`Close` reset the ledger exactly. `Set` still returns `bool` and `defaultPolicy.Add` keeps its signature.
+
 ## [v2.4.1] - 2026-07-06
 
 ### Changed

@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -199,6 +200,15 @@ type Item[V any] struct {
 	Cost       int64
 	Expiration time.Time
 	wait       chan struct{}
+	// admitReply, when non-nil, is the reply channel of a synchronous
+	// SetWithError/SetChecked call. processItems delivers the admission
+	// outcome (including the stable capacity error) exactly once after the
+	// item and all resulting evictions/callbacks have been applied.
+	admitReply chan admissionOutcome
+	// costOverflow marks an item whose cost plus the internal storage cost
+	// would overflow int64. Such a cost is treated as a hard over-limit
+	// rejection rather than letting the addition wrap to a negative value.
+	costOverflow bool
 }
 
 // NewCache returns a new Cache instance and any configuration errors, if any.
@@ -462,6 +472,15 @@ loop:
 				close(i.wait)
 				continue
 			}
+			if i.admitReply != nil {
+				// The item was queued before the boundary but will never be
+				// processed by a live policy; release the synchronous caller
+				// with a definite error instead of letting it block forever.
+				select {
+				case i.admitReply <- admissionOutcome{err: ErrCacheUnavailable}:
+				default:
+				}
+			}
 			if i.flag != itemUpdate {
 				// In itemUpdate, the value is already set in the storedItems.  So, no need to call
 				// onEvict here.
@@ -547,14 +566,41 @@ func (c *Cache[K, V]) processItems() {
 			if i.Cost == 0 && c.cost != nil && i.flag != itemDelete {
 				i.Cost = c.cost(i.Value)
 			}
-			if !c.ignoreInternalCost {
-				// Add the cost of internally storing the object.
-				i.Cost += itemSize
+			if !c.ignoreInternalCost && i.flag != itemDelete {
+				// Add the cost of internally storing the object. Use checked
+				// addition: a user cost within itemSize of MaxInt64 would
+				// otherwise wrap to a negative effective cost and corrupt the
+				// cumulative ledger. Flag the item as over-limit instead.
+				if i.Cost > math.MaxInt64-itemSize {
+					i.costOverflow = true
+				} else {
+					i.Cost += itemSize
+				}
 			}
 
 			switch i.flag {
 			case itemNew:
-				victims, added := c.cachePolicy.Add(i.Key, i.Cost)
+				var victims []*Item[V]
+				var added bool
+				var admitErr error
+				if i.costOverflow {
+					admitErr = ErrCostExceedsMaxCost
+				} else {
+					victims, added, admitErr = c.cachePolicy.AddWithError(i.Key, i.Cost)
+				}
+				if admitErr != nil {
+					// Hard capacity/domain rejection: the policy core returned
+					// before touching any key, counter or candidate sample and
+					// produced no victims, so no eviction callback can run.
+					if i.admitReply != nil {
+						i.admitReply <- admissionOutcome{admitted: false, err: admitErr}
+						continue
+					}
+					// Legacy Set path keeps its historical behavior: the item
+					// is reported through the rejection callback.
+					c.onReject(i)
+					continue
+				}
 				if added {
 					c.storedItems.Set(i)
 					c.Metrics.add(keyAdd, i.Key, 1)
@@ -566,9 +612,15 @@ func (c *Cache[K, V]) processItems() {
 					victim.Conflict, victim.Value = c.storedItems.Del(victim.Key, 0)
 					onEvict(victim)
 				}
+				if i.admitReply != nil {
+					i.admitReply <- admissionOutcome{admitted: added}
+				}
 
 			case itemUpdate:
 				c.cachePolicy.Update(i.Key, i.Cost)
+				if i.admitReply != nil {
+					i.admitReply <- admissionOutcome{admitted: true}
+				}
 
 			case itemDelete:
 				c.cachePolicy.Del(i.Key) // Deals with metrics updates.
