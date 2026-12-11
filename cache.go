@@ -59,11 +59,25 @@ type Cache[K Key, V any] struct {
 	// Each key will be hashed using the provided function. If keyToHash value
 	// is not set, the default keyToHash function is used.
 	keyToHash func(K) (uint64, uint64)
-	// stop is used to stop the processItems goroutine.
+	// stop/done control the currently running processItems goroutine. Every
+	// generation gets a fresh pair (allocated in NewCache and replaced on each
+	// Clear), so a processor that has already exited can never leave a later
+	// Close or Clear blocked sending on a channel with no receiver.
 	stop chan struct{}
 	done chan struct{}
 	// indicates whether cache is closed.
 	isClosed atomic.Bool
+	// clearMu serializes cache lifecycle boundaries against the write paths.
+	// Set/Del/Wait hold a read lock so they can run concurrently with each
+	// other; Clear and Close take the write lock, establishing an explicit
+	// generation boundary that no in-flight or queued write can cross.
+	clearMu sync.RWMutex
+	// generation is the id of the current cache generation. It starts at 0 and
+	// is bumped atomically by every successful Clear. Every item written to
+	// setBuf is tagged with the generation observed when it was produced, so a
+	// processItems goroutine can refuse to apply items belonging to a
+	// superseded generation (they can never become visible again).
+	generation atomic.Uint64
 	// cost calculates cost from a value.
 	cost func(value V) int64
 	// ignoreInternalCost dictates whether to ignore the cost of internally storing
@@ -199,6 +213,13 @@ type Item[V any] struct {
 	Cost       int64
 	Expiration time.Time
 	wait       chan struct{}
+	// generation records the cache generation this item belongs to. Items
+	// tagged with a generation older than the one currently running are
+	// considered stale and are discarded without touching the store, metrics
+	// or callbacks. A zero value means the item predates generation tracking
+	// (e.g. items constructed directly in tests) and is always treated as
+	// belonging to the initial generation.
+	generation uint64
 }
 
 // NewCache returns a new Cache instance and any configuration errors, if any.
@@ -260,18 +281,28 @@ func NewCache[K Key, V any](config *Config[K, V]) (*Cache[K, V], error) {
 	// NOTE: benchmarks seem to show that performance decreases the more
 	//       goroutines we have running cache.processItems(), so 1 should
 	//       usually be sufficient
-	go cache.processItems()
+	go cache.processItems(cache.generation.Load())
 	return cache, nil
 }
 
 // Wait blocks until all buffered writes have been applied. This ensures a call to Set()
 // will be visible to future calls to Get().
+//
+// The returned wait item is tagged with the generation observed on entry, so
+// the signal it waits for can only be completed by a processItems goroutine
+// running that same generation; a concurrent Clear can never let a new
+// generation's write borrow this Wait's completion signal.
 func (c *Cache[K, V]) Wait() {
 	if c == nil || c.isClosed.Load() {
 		return
 	}
+	c.clearMu.RLock()
+	defer c.clearMu.RUnlock()
+	if c.isClosed.Load() {
+		return
+	}
 	wait := make(chan struct{})
-	c.setBuf <- &Item[V]{wait: wait}
+	c.setBuf <- &Item[V]{wait: wait, generation: c.generation.Load()}
 	<-wait
 }
 
@@ -337,6 +368,18 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, cost int64, ttl time.Duration) 
 	}
 
 	keyHash, conflictHash := c.keyToHash(key)
+
+	// Hold the read lock for the whole write so that a concurrent Clear cannot
+	// interleave a generation boundary between the in-memory update below and
+	// the enqueue further down. The item captures the generation in effect
+	// here; once Clear bumps it, this item is stale and can never be applied.
+	c.clearMu.RLock()
+	defer c.clearMu.RUnlock()
+	if c.isClosed.Load() {
+		return false
+	}
+	gen := c.generation.Load()
+
 	i := &Item[V]{
 		flag:       itemNew,
 		Key:        keyHash,
@@ -344,6 +387,7 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, cost int64, ttl time.Duration) 
 		Value:      value,
 		Cost:       cost,
 		Expiration: expiration,
+		generation: gen,
 	}
 	// cost is eventually updated. The expiration must also be immediately updated
 	// to prevent items from being prematurely removed from the map.
@@ -373,6 +417,14 @@ func (c *Cache[K, V]) Del(key K) {
 		return
 	}
 	keyHash, conflictHash := c.keyToHash(key)
+
+	// Mirror SetWithTTL: take the read lock so a concurrent Clear cannot run
+	// halfway through the deletion and resurrect state across generations.
+	c.clearMu.RLock()
+	defer c.clearMu.RUnlock()
+	if c.isClosed.Load() {
+		return
+	}
 	// Delete immediately.
 	_, prev := c.storedItems.Del(keyHash, conflictHash)
 	c.onExit(prev)
@@ -381,9 +433,10 @@ func (c *Cache[K, V]) Del(key K) {
 	// This ensures that if a set is followed by a delete, it will be
 	// applied in the correct order.
 	c.setBuf <- &Item[V]{
-		flag:     itemDelete,
-		Key:      keyHash,
-		Conflict: conflictHash,
+		flag:       itemDelete,
+		Key:        keyHash,
+		Conflict:   conflictHash,
+		generation: c.generation.Load(),
 	}
 }
 
@@ -424,16 +477,27 @@ func (c *Cache[K, V]) IterValues(cb func(v V) (stop bool)) {
 	c.storedItems.IterValues(cb)
 }
 
-// Close stops all goroutines and closes all channels.
+// Close stops all goroutines and closes all channels. It drains and reclaims
+// exactly the resources of the generation that is live when Close runs; a
+// generation already finished by an earlier Clear is not touched again.
 func (c *Cache[K, V]) Close() {
 	if c == nil || c.isClosed.Load() {
 		return
 	}
-	c.Clear()
 
-	// Block until processItems goroutine is returned.
-	c.stop <- struct{}{}
-	<-c.done
+	// Take the write lock for the whole shutdown: once this is held, no Set,
+	// Del or Wait can be in flight or start, so nothing can re-enter setBuf
+	// while we drain it.
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+	if c.isClosed.Load() {
+		return
+	}
+
+	// Quiesce the current generation and reclaim all of its resources. This
+	// also performs the stop/done handshake for the live processor.
+	c.quiesceAndClearLocked()
+
 	close(c.stop)
 	close(c.done)
 	close(c.setBuf)
@@ -442,18 +506,81 @@ func (c *Cache[K, V]) Close() {
 	c.isClosed.Store(true)
 }
 
-// Clear empties the hashmap and zeroes all cachePolicy counters. Note that this is
-// not an atomic operation (but that shouldn't be a problem as it's assumed that
-// Set/Get calls won't be occurring until after this).
-func (c *Cache[K, V]) Clear() {
-	if c == nil || c.isClosed.Load() {
-		return
+// Generation returns the id of the cache generation currently in effect.
+//
+// The initial generation is 0. Every successful Clear closes one generation
+// and opens the next, so the value returned by Clear equals the value reported
+// here afterwards. Callers can compare the generation returned by Clear with
+// the generation tagged on their own writes to tell which generation a given
+// cleanup actually finished.
+func (c *Cache[K, V]) Generation() uint64 {
+	if c == nil {
+		return 0
 	}
-	// Block until processItems goroutine is returned.
+	return c.generation.Load()
+}
+
+// Clear empties the hashmap and zeroes all cachePolicy counters, establishing
+// an explicit generation boundary. It returns the id of the new generation
+// that begins once Clear completes (the first Clear returns 1, then 2, ...).
+//
+// Clear is synchronous and gives a hard boundary: when it returns, every
+// write submitted before the boundary has been fully reclaimed (store entry,
+// policy counter and eviction/exit callbacks), and no item or callback from
+// the superseded generation can become visible afterwards. Writes that begin
+// after the boundary belong to the returned generation and are tracked
+// independently, including their metrics. Repeated Clear calls each close and
+// report their own complete generation.
+func (c *Cache[K, V]) Clear() uint64 {
+	if c == nil {
+		return 0
+	}
+	if c.isClosed.Load() {
+		return c.generation.Load()
+	}
+
+	// The write lock waits for all in-flight Set/Del/Wait (read locks) to
+	// finish and blocks new ones for the duration of the boundary.
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+	if c.isClosed.Load() {
+		return c.generation.Load()
+	}
+
+	// Reclaim the whole previous generation before opening the new one.
+	c.quiesceAndClearLocked()
+
+	// The previous processor has exited and consumed its stop/done pair.
+	// Replace both channels so the next generation owns a fresh handshake and
+	// a later Close/Clear can never block on a channel nobody is listening to.
+	close(c.stop)
+	close(c.done)
+	c.stop = make(chan struct{})
+	c.done = make(chan struct{})
+
+	// Open the next generation and restart the processing goroutine bound to
+	// it. Any item still referencing the previous generation is now stale.
+	newGen := c.generation.Add(1)
+	go c.processItems(newGen)
+	return newGen
+}
+
+// quiesceAndClearLocked stops the current processItems goroutine, drains every
+// item it will never process and reclaims the store, policy and metrics of the
+// live generation. The caller must hold c.clearMu for writing, which
+// guarantees no producer can append to setBuf concurrently.
+func (c *Cache[K, V]) quiesceAndClearLocked() {
+	// Block until the current processItems goroutine has stopped. From this
+	// point on, nothing is reading setBuf, so the drain below is complete and
+	// no queued write can be applied late.
 	c.stop <- struct{}{}
 	<-c.done
 
-	// Clear out the setBuf channel.
+	// Drain every item left in the setBuf channel. These writes were accepted
+	// before the boundary and therefore belong to the generation being closed:
+	// release their waiters and run the same exit/eviction handling the
+	// processing goroutine would have, so every old-generation resource is
+	// reclaimed before we report the boundary.
 loop:
 	for {
 		select {
@@ -479,8 +606,6 @@ loop:
 	if c.Metrics != nil {
 		c.Metrics.Clear()
 	}
-	// Restart processItems goroutine.
-	go c.processItems()
 }
 
 // MaxCost returns the max cost of the cache.
@@ -507,8 +632,11 @@ func (c *Cache[K, V]) RemainingCost() int64 {
 	return c.cachePolicy.Cap()
 }
 
-// processItems is ran by goroutines processing the Set buffer.
-func (c *Cache[K, V]) processItems() {
+// processItems is ran by goroutines processing the Set buffer. The gen
+// argument is the generation this goroutine owns: it only applies items tagged
+// with that generation, so an item queued by a superseded generation can never
+// touch the store, policy, metrics or callbacks after a Clear.
+func (c *Cache[K, V]) processItems(gen uint64) {
 	startTs := make(map[uint64]time.Time)
 	numToKeep := 100000 // TODO: Make this configurable via options.
 
@@ -539,6 +667,16 @@ func (c *Cache[K, V]) processItems() {
 	for {
 		select {
 		case i := <-c.setBuf:
+			// Generation boundary check: anything tagged with an older
+			// generation belongs to a cache that has already been cleared.
+			// Drop it silently (no store write, no metric, no callback); only
+			// release a waiter so its Wait call cannot block forever.
+			if i.generation != gen {
+				if i.wait != nil {
+					close(i.wait)
+				}
+				continue
+			}
 			if i.wait != nil {
 				close(i.wait)
 				continue

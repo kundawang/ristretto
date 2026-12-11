@@ -7,6 +7,21 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Changed
+
+- `Cache.Clear` now establishes an explicit generation boundary and returns
+  the new generation id (`uint64`). It is safe to call concurrently with
+  `Set`/`Del`/`Wait`: when it returns, all writes submitted before the
+  boundary have been reclaimed and can never become visible afterwards, while
+  writes after it belong to the new generation with independent metrics.
+- Add `Cache.Generation()` reporting the generation currently in effect.
+
+### Fixed
+
+- Fix writes submitted but not yet processed before a `Clear` (or `Close`)
+  being applied afterwards, leaking old-generation data, metrics and
+  eviction callbacks into the new cache state.
+
 ## [v2.4.0] - 2026-01-21
 
 ### Added
