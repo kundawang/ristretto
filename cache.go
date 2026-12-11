@@ -139,8 +139,11 @@ type Config[K Key, V any] struct {
 
 	// ShouldUpdate is called when a value already exists in cache and is being updated.
 	// If ShouldUpdate returns true, the cache continues with the update (Set). If the
-	// function returns false, no changes are made in the cache. If the value doesn't
-	// already exist, the cache continue with setting that value for the given key.
+	// function returns false, the Set returns false and no changes are made in the
+	// cache: the previous value, TTL and cost all remain in place, and the rejected
+	// value is reported through OnReject/OnExit without consuming any cost. If the
+	// value doesn't already exist, the cache continue with setting that value for
+	// the given key.
 	//
 	// In this function, you can check whether the new value is valid. For example, if
 	// your value has timestamp assosicated with it, you could check whether the new
@@ -300,6 +303,13 @@ func (c *Cache[K, V]) Get(key K) (V, bool) {
 // its determined that the key-value item isn't worth keeping, but otherwise the
 // item will be added and other items will be evicted in order to make room.
 //
+// When the key already exists, the value, TTL and cost are replaced as one
+// atomic generation, synchronously with the call: exactly one generation's
+// cost is ever counted against MaxCost and readers can never observe a new
+// value billed at the previous generation's cost. Such an overwrite returns
+// false only when ShouldUpdate rejects the new value (in which case nothing
+// changes); it is not affected by internal buffer contention.
+//
 // To dynamically evaluate the items cost using the Config.Coster function, set
 // the cost parameter to 0 and Coster will be ran when needed in order to find
 // the items true cost.
@@ -345,26 +355,80 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, cost int64, ttl time.Duration) 
 		Cost:       cost,
 		Expiration: expiration,
 	}
-	// cost is eventually updated. The expiration must also be immediately updated
-	// to prevent items from being prematurely removed from the map.
-	if prev, ok := c.storedItems.Update(i); ok {
-		c.onExit(prev)
-		i.flag = itemUpdate
+
+	// Fast path for overwrites. An overwrite must publish value, TTL and cost
+	// as one atomic generation: we hold the policy lock while swapping the
+	// stored value and replacing the accounted cost, so no reader can ever
+	// observe the new value billed at the old cost (or vice versa). Nothing is
+	// sent to the asynchronous set buffer on this path, therefore a full buffer
+	// cannot leave the cache with a half-applied overwrite.
+	c.cachePolicy.Lock()
+	// Only keys the policy currently tracks are resident generations. If the
+	// key is not tracked, the item goes through the normal itemNew admission
+	// path below and the store is not touched here.
+	if c.cachePolicy.tracksLocked(keyHash) {
+		// Capture the previous expiration so the swap can be rolled back to the
+		// exact previous generation if the cost replacement cannot be published.
+		oldExpiration := c.storedItems.Expiration(keyHash)
+		prev, result := c.storedItems.Update(i)
+		switch result {
+		case updateRejected:
+			// The previous generation stays fully intact: its value remains in
+			// the store and its cost remains in the budget. Neither the old nor
+			// the new cost is consumed by this failed attempt.
+			c.cachePolicy.Unlock()
+			c.onReject(i)
+			return false
+		case updateReplaced:
+			// Swap the cost inside the same critical section as the value swap.
+			// Exactly one generation is billed; if the key vanished from the
+			// policy mid-operation, roll the store swap back so value and cost
+			// never belong to different generations.
+			i.Cost = c.finalizeCost(i)
+			if !c.cachePolicy.replaceCostLocked(keyHash, i.Cost) {
+				i.Value = prev
+				i.Expiration = oldExpiration
+				c.storedItems.Update(i)
+				c.cachePolicy.Unlock()
+				c.onReject(i)
+				return false
+			}
+			c.cachePolicy.Unlock()
+			// The previous generation left the cache only after its replacement
+			// was fully published.
+			c.onExit(prev)
+			return true
+		default:
+			// Tracked by the policy but absent from the store (e.g. a concurrent
+			// eviction in flight). Fall through to normal admission.
+		}
 	}
+	c.cachePolicy.Unlock()
+
 	// Attempt to send item to cachePolicy.
 	select {
 	case c.setBuf <- i:
 		return true
 	default:
-		if i.flag == itemUpdate {
-			// Return true if this was an update operation since we've already
-			// updated the storedItems. For all the other operations (set/delete), we
-			// return false which means the item was not inserted.
-			return true
-		}
 		c.Metrics.add(dropSets, keyHash, 1)
 		return false
 	}
+}
+
+// finalizeCost resolves the effective cost of an item: it runs the optional
+// Cost evaluator for a zero cost and adds the internal storage cost. The same
+// resolution is used by the synchronous overwrite path and the asynchronous
+// admission path, so a key is never billed under different cost rules across
+// generations.
+func (c *Cache[K, V]) finalizeCost(i *Item[V]) int64 {
+	cost := i.Cost
+	if cost == 0 && c.cost != nil && i.flag != itemDelete {
+		cost = c.cost(i.Value)
+	}
+	if !c.ignoreInternalCost {
+		cost += itemSize
+	}
+	return cost
 }
 
 // Del deletes the key-value item from the cache if it exists.
@@ -544,13 +608,7 @@ func (c *Cache[K, V]) processItems() {
 				continue
 			}
 			// Calculate item cost value if new or update.
-			if i.Cost == 0 && c.cost != nil && i.flag != itemDelete {
-				i.Cost = c.cost(i.Value)
-			}
-			if !c.ignoreInternalCost {
-				// Add the cost of internally storing the object.
-				i.Cost += itemSize
-			}
+			i.Cost = c.finalizeCost(i)
 
 			switch i.flag {
 			case itemNew:

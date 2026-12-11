@@ -7,6 +7,18 @@ adhere to [Semantic Versioning](http://semver.org/spec/v2.0.0.html) starting v1.
 
 ## [Unreleased]
 
+### Fixed
+
+- Make same-key overwrites atomic: value, TTL and cost are now replaced as a
+  single generation under one critical section, so exactly one generation's
+  cost is ever counted against `MaxCost`. Previously the stored value was
+  swapped synchronously while the cost replacement was applied asynchronously
+  (and skipped entirely when the internal buffer was full), which could leave
+  the new value billed at the old cost and cause premature eviction or
+  incorrect rejections on an unrelated later write. A `ShouldUpdate` rejection
+  no longer mutates the cost budget or overwrite statistics, and failed
+  overwrites consume neither the old nor the new cost.
+
 ## [v2.4.0] - 2026-01-21
 
 ### Added

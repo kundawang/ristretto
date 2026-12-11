@@ -10,6 +10,21 @@ import (
 	"time"
 )
 
+type updateResult int
+
+const (
+	// updateMissing means the key was not present in the store, so nothing was
+	// changed.
+	updateMissing updateResult = iota
+	// updateRejected means the key was present but the update was rejected,
+	// either by the conflict hash check or by the ShouldUpdate callback. The
+	// stored value is left untouched.
+	updateRejected
+	// updateReplaced means the stored value (and expiration) was atomically
+	// replaced. The returned value is the previous generation's value.
+	updateReplaced
+)
+
 type updateFn[V any] func(cur, prev V) bool
 
 // TODO: Do we need this to be a separate struct from Item?
@@ -37,9 +52,11 @@ type store[V any] interface {
 	Set(*Item[V])
 	// Del deletes the key-value pair from the Map.
 	Del(uint64, uint64) (uint64, V)
-	// Update attempts to update the key with a new value and returns true if
-	// successful.
-	Update(*Item[V]) (V, bool)
+	// Update attempts to update the key with a new value. It returns the
+	// previous value (zero value unless the update was applied) and a three-way
+	// result distinguishing a missing key from a rejected update and a
+	// successful replacement.
+	Update(*Item[V]) (V, updateResult)
 	// Cleanup removes items that have an expired TTL.
 	Cleanup(policy *defaultPolicy[V], onEvict func(item *Item[V]))
 	// Clear clears all contents of the store.
@@ -127,7 +144,7 @@ func (sm *shardedMap[V]) Del(key, conflict uint64) (uint64, V) {
 	return sm.shards[key%numShards].Del(key, conflict)
 }
 
-func (sm *shardedMap[V]) Update(newItem *Item[V]) (V, bool) {
+func (sm *shardedMap[V]) Update(newItem *Item[V]) (V, updateResult) {
 	return sm.shards[newItem.Key%numShards].Update(newItem)
 }
 
@@ -240,18 +257,20 @@ func (m *lockedMap[V]) Del(key, conflict uint64) (uint64, V) {
 	return item.conflict, item.value
 }
 
-func (m *lockedMap[V]) Update(newItem *Item[V]) (V, bool) {
+func (m *lockedMap[V]) Update(newItem *Item[V]) (V, updateResult) {
 	m.Lock()
 	defer m.Unlock()
 	item, ok := m.data[newItem.Key]
 	if !ok {
-		return zeroValue[V](), false
+		return zeroValue[V](), updateMissing
 	}
 	if newItem.Conflict != 0 && (newItem.Conflict != item.conflict) {
-		return zeroValue[V](), false
+		return item.value, updateRejected
 	}
 	if m.shouldUpdate != nil && !m.shouldUpdate(newItem.Value, item.value) {
-		return item.value, false
+		// The caller must not touch the cost budget or any statistics: the
+		// previous generation stays resident with its previous cost.
+		return item.value, updateRejected
 	}
 
 	m.em.update(newItem.Key, newItem.Conflict, item.expiration, newItem.Expiration)
@@ -262,7 +281,7 @@ func (m *lockedMap[V]) Update(newItem *Item[V]) (V, bool) {
 		expiration: newItem.Expiration,
 	}
 
-	return item.value, true
+	return item.value, updateReplaced
 }
 
 func (m *lockedMap[V]) Clear(onEvict func(item *Item[V])) {

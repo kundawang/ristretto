@@ -217,12 +217,12 @@ func TestShouldUpdate(t *testing.T) {
 	}
 	s.Set(&i)
 	i.Value = 1
-	_, ok := s.Update(&i)
-	require.False(t, ok)
+	_, result := s.Update(&i)
+	require.Equal(t, updateRejected, result)
 
 	i.Value = 3
-	_, ok = s.Update(&i)
-	require.True(t, ok)
+	_, result = s.Update(&i)
+	require.Equal(t, updateReplaced, result)
 }
 
 func TestStoreUpdate(t *testing.T) {
@@ -235,8 +235,8 @@ func TestStoreUpdate(t *testing.T) {
 	}
 	s.Set(&i)
 	i.Value = 2
-	_, ok := s.Update(&i)
-	require.True(t, ok)
+	_, result := s.Update(&i)
+	require.Equal(t, updateReplaced, result)
 
 	val, ok := s.Get(key, conflict)
 	require.True(t, ok)
@@ -247,8 +247,8 @@ func TestStoreUpdate(t *testing.T) {
 	require.Equal(t, 2, val)
 
 	i.Value = 3
-	_, ok = s.Update(&i)
-	require.True(t, ok)
+	_, result = s.Update(&i)
+	require.Equal(t, updateReplaced, result)
 
 	val, ok = s.Get(key, conflict)
 	require.True(t, ok)
@@ -260,8 +260,8 @@ func TestStoreUpdate(t *testing.T) {
 		Conflict: conflict,
 		Value:    2,
 	}
-	_, ok = s.Update(&i)
-	require.False(t, ok)
+	_, result = s.Update(&i)
+	require.Equal(t, updateMissing, result)
 	val, ok = s.Get(key, conflict)
 	require.False(t, ok)
 	require.Empty(t, val)
@@ -290,8 +290,8 @@ func TestStoreCollision(t *testing.T) {
 	require.True(t, ok)
 	require.NotEqual(t, 2, val)
 
-	_, ok = s.Update(&i)
-	require.False(t, ok)
+	_, result := s.Update(&i)
+	require.Equal(t, updateRejected, result)
 	val, ok = s.Get(1, 0)
 	require.True(t, ok)
 	require.NotEqual(t, 2, val)

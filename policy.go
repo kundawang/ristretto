@@ -194,6 +194,25 @@ func (p *defaultPolicy[V]) Update(key uint64, cost int64) {
 	p.Unlock()
 }
 
+// tracksLocked reports whether the policy currently accounts for the key. The
+// caller must hold the policy lock. It is the source of truth for whether a
+// generation has been admitted: an overwrite may only swap the cost of a key
+// that is tracked here.
+func (p *defaultPolicy[V]) tracksLocked(key uint64) bool {
+	_, ok := p.evict.keyCosts[key]
+	return ok
+}
+
+// replaceCostLocked atomically swaps the accounted cost of a resident key. It
+// must be called while the caller holds the policy lock and while the matching
+// store value swap is performed in the same critical section, so that value and
+// cost always belong to the same generation. Exactly one generation's cost is
+// ever counted: the previous cost is removed from the used budget and the new
+// cost takes its place. It returns false when the key is not tracked.
+func (p *defaultPolicy[V]) replaceCostLocked(key uint64, cost int64) bool {
+	return p.evict.replaceIfHas(key, cost)
+}
+
 func (p *defaultPolicy[V]) Cost(key uint64) int64 {
 	p.Lock()
 	if cost, found := p.evict.keyCosts[key]; found {
@@ -310,19 +329,37 @@ func (p *sampledLFU) updateIfHas(key uint64, cost int64) bool {
 	if prev, found := p.keyCosts[key]; found {
 		// Update the cost of an existing key, but don't worry about evicting.
 		// Evictions will be handled the next time a new item is added.
-		p.metrics.add(keyUpdate, key, 1)
-		if prev > cost {
-			diff := prev - cost
-			p.metrics.add(costAdd, key, ^(uint64(diff) - 1))
-		} else if cost > prev {
-			diff := cost - prev
-			p.metrics.add(costAdd, key, uint64(diff))
-		}
-		p.used += cost - prev
-		p.keyCosts[key] = cost
+		p.applyCostUpdate(key, prev, cost)
 		return true
 	}
 	return false
+}
+
+// replaceIfHas is the locked, generation-aware variant of updateIfHas. It only
+// swaps the cost of an already tracked key; it never admits or evicts, so a
+// failed overwrite cannot leave the budget without either generation's cost.
+func (p *sampledLFU) replaceIfHas(key uint64, cost int64) bool {
+	prev, found := p.keyCosts[key]
+	if !found {
+		return false
+	}
+	p.applyCostUpdate(key, prev, cost)
+	return true
+}
+
+// applyCostUpdate replaces prev with cost, keeping used and the metrics aligned
+// with a single accounted generation. Callers must hold the policy lock.
+func (p *sampledLFU) applyCostUpdate(key uint64, prev, cost int64) {
+	p.metrics.add(keyUpdate, key, 1)
+	if prev > cost {
+		diff := prev - cost
+		p.metrics.add(costAdd, key, ^(uint64(diff) - 1))
+	} else if cost > prev {
+		diff := cost - prev
+		p.metrics.add(costAdd, key, uint64(diff))
+	}
+	p.used += cost - prev
+	p.keyCosts[key] = cost
 }
 
 func (p *sampledLFU) clear() {
