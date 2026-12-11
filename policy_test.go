@@ -96,8 +96,8 @@ func TestPolicyHas(t *testing.T) {
 func TestPolicyDel(t *testing.T) {
 	p := newDefaultPolicy[int](100, 10)
 	p.Add(1, 1)
-	p.Del(1)
-	p.Del(2)
+	p.Del(1, false)
+	p.Del(2, false)
 	require.False(t, p.Has(1))
 	require.False(t, p.Has(2))
 }

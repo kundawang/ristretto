@@ -571,7 +571,10 @@ func (c *Cache[K, V]) processItems() {
 				c.cachePolicy.Update(i.Key, i.Cost)
 
 			case itemDelete:
-				c.cachePolicy.Del(i.Key) // Deals with metrics updates.
+				// Explicit Cache.Del: policy removal accounts for the legacy
+				// keyEvict total and the finer keyDelete total as one paired
+				// update coordinated with snapshot collections.
+				c.cachePolicy.Del(i.Key, true)
 				_, val := c.storedItems.Del(i.Key, i.Conflict)
 				c.onExit(val)
 			}
@@ -611,6 +614,12 @@ const (
 	// floor.
 	dropGets
 	keepGets
+	// keyDelete counts explicit Cache.Del removals that removed a tracked key.
+	// It is a finer-grained view of keyEvict, which historically counts every
+	// sampledLFU removal (policy eviction victims, TTL cleanup and explicit
+	// deletes alike). Same-generation snapshots expose both so the
+	// added/updated/deleted/evicted algebra can be reconciled exactly.
+	keyDelete
 	// This should be the final enum. Other enums should be set before this.
 	doNotUse
 )
@@ -639,6 +648,8 @@ func stringFor(t metricType) string {
 		return "gets-dropped"
 	case keepGets:
 		return "gets-kept"
+	case keyDelete:
+		return "keys-deleted"
 	default:
 		return "unidentified"
 	}
@@ -650,6 +661,23 @@ type Metrics struct {
 
 	mu   sync.RWMutex
 	life *z.HistogramData // Tracks the life expectancy of a key.
+
+	// snapshotMu coordinates whole-vector snapshot collections with Clear's
+	// counter reset. The hot-path add() does not take it, so the sharded
+	// counters stay lock-free; only a complete snapshot sweep and the Clear
+	// boundary (and the paired delete accounting) participate. A snapshot
+	// holding the read lock can never read a vector that straddles a Clear
+	// generation because Clear's write lock waits for the sweep to finish and
+	// zeroes every slot only while holding it.
+	snapshotMu sync.RWMutex
+	// epoch is the Clear generation observed by snapshot readers: 0 for the
+	// lifetime before the first Clear, incremented once per Clear while
+	// snapshotMu is held. Guarded by snapshotMu.
+	epoch uint64
+	// collectSeq numbers successful snapshot collections. It is atomic because
+	// Snapshot holds only an RLock and therefore cannot mutate epoch-guarded
+	// state.
+	collectSeq atomic.Uint64
 }
 
 func newMetrics() *Metrics {
@@ -712,6 +740,13 @@ func (p *Metrics) KeysUpdated() uint64 {
 // KeysEvicted is the total number of keys evicted.
 func (p *Metrics) KeysEvicted() uint64 {
 	return p.get(keyEvict)
+}
+
+// KeysDeleted is the total number of explicit Cache.Del removals of keys that
+// were tracked by the policy. It is a finer-grained subset of KeysEvicted,
+// which also includes policy evictions and TTL cleanup.
+func (p *Metrics) KeysDeleted() uint64 {
+	return p.get(keyDelete)
 }
 
 // CostAdded is the sum of costs that have been added (successful Set calls).
@@ -782,6 +817,12 @@ func (p *Metrics) Clear() {
 	if p == nil {
 		return
 	}
+	// Hold the snapshot coherence lock for the entire reset so a concurrent
+	// Snapshot/CollectSnapshot either completes against the previous
+	// generation or starts after every slot has been zeroed and the epoch has
+	// advanced. It can never publish a half-old, half-zero mixed generation.
+	p.snapshotMu.Lock()
+	defer p.snapshotMu.Unlock()
 	for i := 0; i < doNotUse; i++ {
 		for j := range p.all[i] {
 			atomic.StoreUint64(p.all[i][j], 0)
@@ -790,6 +831,7 @@ func (p *Metrics) Clear() {
 	p.mu.Lock()
 	p.life = z.NewHistogramData(z.HistogramBounds(1, 16))
 	p.mu.Unlock()
+	p.epoch++
 }
 
 // String returns a string representation of the metrics.

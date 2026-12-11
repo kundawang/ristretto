@@ -175,10 +175,25 @@ func (p *defaultPolicy[V]) Has(key uint64) bool {
 	return exists
 }
 
-func (p *defaultPolicy[V]) Del(key uint64) {
+// Del removes key from the eviction metadata and reports whether a tracked key
+// was actually removed. When explicit is true the call originates from
+// Cache.Del (the itemDelete path): the legacy keyEvict removal accounting and
+// the finer keyDelete counter are advanced as a paired update under the metrics
+// snapshot coherence lock, so a same-generation snapshot can never observe one
+// half of the pair. TTL cleanup passes false because expiry is an eviction, not
+// an explicit deletion.
+func (p *defaultPolicy[V]) Del(key uint64, explicit bool) bool {
 	p.Lock()
-	p.evict.del(key)
-	p.Unlock()
+	defer p.Unlock()
+	if explicit {
+		p.metrics.snapshotLock()
+		defer p.metrics.snapshotUnlock()
+	}
+	removed := p.evict.del(key)
+	if explicit && removed {
+		p.metrics.add(keyDelete, key, 1)
+	}
+	return removed
 }
 
 func (p *defaultPolicy[V]) Cap() int64 {
@@ -285,15 +300,16 @@ func (p *sampledLFU) fillSample(in []*policyPair) []*policyPair {
 	return in
 }
 
-func (p *sampledLFU) del(key uint64) {
+func (p *sampledLFU) del(key uint64) bool {
 	cost, ok := p.keyCosts[key]
 	if !ok {
-		return
+		return false
 	}
 	p.used -= cost
 	delete(p.keyCosts, key)
 	p.metrics.add(costEvict, key, uint64(cost))
 	p.metrics.add(keyEvict, key, 1)
+	return true
 }
 
 func (p *sampledLFU) add(key uint64, cost int64) {

@@ -140,7 +140,7 @@ func (m *expirationMap[V]) cleanup(store store[V], policy *defaultPolicy[V], onE
 			}
 
 			cost := policy.Cost(key)
-			policy.Del(key)
+			policy.Del(key, false)
 			_, value := store.Del(key, conflict)
 
 			if onEvict != nil {
